@@ -1,0 +1,369 @@
+import express from "express";
+import cors from "cors";
+import chalk from "chalk";
+import fetch from "node-fetch";
+import mongoose from "mongoose";
+import bcrypt from "bcryptjs";
+import jwt from "jsonwebtoken";
+import { v4 as uuidv4 } from 'uuid';
+import dotenv from 'dotenv';
+
+dotenv.config();
+
+const app = express();
+
+app.use(cors({
+  origin: ['http://localhost:3000', 'http://146.190.98.149:3000', 'http://localhost:3001', 'http://146.190.98.149:3001'],
+  credentials: true,
+}));
+
+app.use(express.json());
+
+mongoose.connect(process.env.MONGODB_URI)
+  .then(() => {
+    console.log(chalk.magenta("✅ MongoDB Connected"));
+    seedAdmin();
+  })
+  .catch(err => console.error(chalk.red("❌ MongoDB connection error:", err)));
+
+const userSchema = new mongoose.Schema({
+  username: { type: String, required: true, unique: true },
+  password: { type: String, required: true },
+  apiKey: { type: String, unique: true, sparse: true },
+  apiUsage: { type: Number, default: 0 },
+  apiKeyGeneratedAt: { type: Date },
+  registrationUuid: { type: String, unique: true, sparse: true },
+  isAdmin: { type: Boolean, default: false },
+  isVerified: { type: Boolean, default: false },
+}, { timestamps: true });
+
+const User = mongoose.model("User", userSchema);
+
+const chatSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  sessionId: { type: String, required: true, unique: true },
+  title: { type: String, default: 'New Chat' },
+  systemPrompt: { type: String },
+  messages: [{
+    role: { type: String, required: true },
+    content: { type: String, required: true },
+    timestamp: { type: Date, default: Date.now }
+  }]
+}, { timestamps: true });
+
+const Chat = mongoose.model("Chat", chatSchema);
+
+const configSchema = new mongoose.Schema({
+  key: { type: String, required: true, unique: true },
+  value: { type: mongoose.Schema.Types.Mixed, required: true }
+});
+
+const Config = mongoose.model("Config", configSchema);
+
+async function seedAdmin() {
+  try {
+    const adminExists = await User.findOne({ username: "wanzofc" });
+    if (!adminExists) {
+      const hashedPassword = await bcrypt.hash("itil321", 10);
+      const admin = new User({
+        username: "wanzofc",
+        password: hashedPassword,
+        isAdmin: true,
+        isVerified: true,
+        apiKey: uuidv4()
+      });
+      await admin.save();
+      console.log(chalk.green("✅ Admin 'wanzofc' created successfully"));
+    }
+  } catch (error) {
+    console.error("Admin seeding error:", error);
+  }
+}
+
+app.use((req, res, next) => {
+  console.log(
+    chalk.green(`[${new Date().toISOString()}]`),
+    chalk.blue(req.method),
+    chalk.yellow(req.originalUrl)
+  );
+  next();
+});
+
+const checkMaintenanceMode = async (req, res, next) => {
+  try {
+    const maintenance = await Config.findOne({ key: 'maintenance_mode' });
+    if (maintenance && maintenance.value === true) {
+      const token = req.header('Authorization')?.split(' ')[1];
+      if (token) {
+        try {
+          const verified = jwt.verify(token, process.env.JWT_SECRET);
+          const user = await User.findById(verified._id);
+          if (user && user.isAdmin) {
+            return next();
+          }
+        } catch (e) {}
+      }
+      return res.status(503).json({ error: "Server is currently in maintenance mode." });
+    }
+    next();
+  } catch (err) {
+    next();
+  }
+};
+
+const authenticateToken = (req, res, next) => {
+  const token = req.header('Authorization')?.split(' ')[1];
+  if (!token) return res.status(401).json({ error: 'Access Denied' });
+
+  try {
+    const verified = jwt.verify(token, process.env.JWT_SECRET);
+    req.user = verified;
+    next();
+  } catch (err) {
+    res.status(400).json({ error: 'Invalid Token' });
+  }
+};
+
+const authorizeApiKey = async (req, res, next) => {
+  await checkMaintenanceMode(req, res, async () => {
+    const userApiKey = req.headers["x-api-key"];
+    if (!userApiKey) return res.status(403).json({ error: "API key is required" });
+
+    try {
+      const user = await User.findOne({ apiKey: userApiKey });
+      if (!user) return res.status(403).json({ error: "Invalid API key" });
+
+      const now = new Date();
+      const lastGenerated = user.apiKeyGeneratedAt;
+      const oneDay = 24 * 60 * 60 * 1000;
+
+      if (lastGenerated && (now.getTime() - lastGenerated.getTime() > oneDay)) {
+        user.apiUsage = 0;
+        await user.save();
+      }
+
+      if (user.apiUsage >= 100 && !user.isAdmin) {
+        return res.status(429).json({ error: "API limit exceeded (100/day)" });
+      }
+
+      req.user = user;
+      next();
+    } catch (err) {
+      res.status(500).json({ error: "Auth Error" });
+    }
+  });
+};
+
+const verifyAdmin = async (req, res, next) => {
+  try {
+    const user = await User.findById(req.user._id);
+    if (!user || !user.isAdmin) {
+      return res.status(403).json({ error: "Admin access required" });
+    }
+    next();
+  } catch (err) {
+    res.status(500).json({ error: "Admin Verification Error" });
+  }
+};
+
+app.get('/generate-registration-link', checkMaintenanceMode, (req, res) => {
+  const registrationUuid = uuidv4();
+  res.json({ link: `/register/${registrationUuid}` });
+});
+
+app.post("/register/:uuid", checkMaintenanceMode, async (req, res) => {
+  const { uuid } = req.params;
+  const { username, password } = req.body;
+
+  try {
+    const existingUser = await User.findOne({ username });
+    if (existingUser) return res.status(409).json({ error: "Username exists" });
+
+    const hashedPassword = await bcrypt.hash(password, 10);
+    const newUser = new User({
+      username,
+      password: hashedPassword,
+      registrationUuid: uuid,
+      isVerified: true
+    });
+
+    await newUser.save();
+    res.status(201).json({ message: "User registered" });
+  } catch (err) {
+    res.status(500).json({ error: "Register failed" });
+  }
+});
+
+app.post("/login", checkMaintenanceMode, async (req, res) => {
+  const { username, password } = req.body;
+
+  try {
+    const user = await User.findOne({ username });
+    if (!user) return res.status(400).json({ error: "Invalid credentials" });
+
+    const isMatch = await bcrypt.compare(password, user.password);
+    if (!isMatch) return res.status(400).json({ error: "Invalid credentials" });
+
+    const token = jwt.sign({ _id: user._id, username: user.username, isAdmin: user.isAdmin }, process.env.JWT_SECRET, { expiresIn: '7d' });
+    res.json({ message: "Login success", token, username: user.username, apiKey: user.apiKey, isAdmin: user.isAdmin });
+  } catch (err) {
+    res.status(500).json({ error: "Login failed" });
+  }
+});
+
+app.get("/profile", authenticateToken, async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id).select("-password");
+    res.json({ user });
+  } catch (err) {
+    res.status(500).json({ error: "Fetch profile failed" });
+  }
+});
+
+app.post("/generate-apikey", authenticateToken, checkMaintenanceMode, async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id);
+    const newApiKey = uuidv4();
+    user.apiKey = newApiKey;
+    user.apiUsage = 0;
+    user.apiKeyGeneratedAt = new Date();
+    await user.save();
+    res.json({ apiKey: newApiKey });
+  } catch (err) {
+    res.status(500).json({ error: "Generate key failed" });
+  }
+});
+
+app.get("/api/ollama-models", authenticateToken, checkMaintenanceMode, async (req, res) => {
+  try {
+    const ollamaRes = await fetch("http://localhost:11434/api/tags");
+    if (!ollamaRes.ok) throw new Error("Ollama unreachable");
+    const data = await ollamaRes.json();
+    res.json(data.models);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Failed to fetch models" });
+  }
+});
+
+app.get("/chats", authenticateToken, async (req, res) => {
+  try {
+    const chats = await Chat.find({ userId: req.user._id }).sort({ updatedAt: -1 }).select('sessionId title updatedAt');
+    res.json(chats);
+  } catch (err) {
+    res.status(500).json({ error: "Failed to fetch chats" });
+  }
+});
+
+app.get("/chat/:sessionId", authenticateToken, async (req, res) => {
+  try {
+    const chat = await Chat.findOne({ sessionId: req.params.sessionId, userId: req.user._id });
+    if (!chat) return res.status(404).json({ error: "Chat not found" });
+    res.json(chat);
+  } catch (err) {
+    res.status(500).json({ error: "Failed to fetch chat" });
+  }
+});
+
+app.post("/chat", authorizeApiKey, async (req, res) => {
+  const { model, prompt, sessionId, systemPrompt } = req.body;
+  
+  try {
+    const user = await User.findById(req.user._id);
+    if (!user.isAdmin) {
+       user.apiUsage += 1;
+       await user.save();
+    }
+
+    let chat;
+    if (sessionId) {
+      chat = await Chat.findOne({ sessionId, userId: user._id });
+      if (!chat) {
+        chat = new Chat({ userId: user._id, sessionId, systemPrompt: systemPrompt || "", messages: [] });
+      }
+    }
+
+    if (chat && systemPrompt) chat.systemPrompt = systemPrompt;
+
+    let fullPrompt = prompt;
+    if (chat && chat.systemPrompt) {
+      fullPrompt = `System: ${chat.systemPrompt}\nUser: ${prompt}`;
+    } else if (systemPrompt) {
+      fullPrompt = `System: ${systemPrompt}\nUser: ${prompt}`;
+    }
+
+    const ollamaRes = await fetch("http://localhost:11434/api/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model, prompt: fullPrompt, stream: false })
+    });
+
+    const data = await ollamaRes.json();
+
+    if (chat) {
+      if (chat.messages.length === 0) {
+        chat.title = prompt.substring(0, 30) + "...";
+      }
+      chat.messages.push({ role: 'user', content: prompt });
+      chat.messages.push({ role: 'ai', content: data.response });
+      await chat.save();
+    }
+
+    res.json({
+      response: data.response,
+      duration: data.total_duration,
+      sessionId: chat ? chat.sessionId : null
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Chat failed" });
+  }
+});
+
+app.get("/admin/stats", authenticateToken, verifyAdmin, async (req, res) => {
+  try {
+    const userCount = await User.countDocuments();
+    const chatCount = await Chat.countDocuments();
+    const maintenance = await Config.findOne({ key: 'maintenance_mode' });
+    const users = await User.find().select('username apiUsage isAdmin isVerified createdAt').sort({ createdAt: -1 });
+    
+    res.json({
+      userCount,
+      chatCount,
+      maintenanceMode: maintenance ? maintenance.value : false,
+      users
+    });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to fetch stats" });
+  }
+});
+
+app.post("/admin/maintenance", authenticateToken, verifyAdmin, async (req, res) => {
+  try {
+    const { enabled } = req.body;
+    await Config.findOneAndUpdate(
+      { key: 'maintenance_mode' },
+      { value: enabled },
+      { upsert: true, new: true }
+    );
+    res.json({ message: `Maintenance mode ${enabled ? 'enabled' : 'disabled'}` });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to toggle maintenance" });
+  }
+});
+
+app.post("/admin/delete-user", authenticateToken, verifyAdmin, async (req, res) => {
+  try {
+    const { userId } = req.body;
+    if (userId === req.user._id) return res.status(400).json({ error: "Cannot delete self" });
+    await User.findByIdAndDelete(userId);
+    await Chat.deleteMany({ userId });
+    res.json({ message: "User deleted" });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to delete user" });
+  }
+});
+n
+app.listen(3000, "0.0.0.0", () => {
+  console.log(chalk.cyan("✅ API ready on port 3000"));
+});
